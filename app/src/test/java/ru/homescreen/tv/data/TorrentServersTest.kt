@@ -44,6 +44,36 @@ class TorrentServersTest {
         "206 Partial Content\r\nContent-Range: bytes $a-$b/$size" to ByteArray((b - a + 1).toInt())
     }
 
+    /** Sends [rate] bytes a second by the clock: short sleeps alone run several times longer than asked. */
+    private fun paced(rate: Long, size: Long = 1_000_000): String {
+        val s = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).also { open += it }
+        thread(isDaemon = true) {
+            while (true) {
+                val c = try { s.accept() } catch (e: Exception) { return@thread }
+                thread(isDaemon = true) {
+                    runCatching {
+                        c.use {
+                            val r = it.getInputStream().bufferedReader()
+                            val range = generateSequence(r::readLine).takeWhile(String::isNotEmpty).toList().first { l -> l.startsWith("Range:", true) }
+                            val (a, b) = Regex("bytes=(\\d+)-(\\d+)").find(range)!!.destructured
+                            val o = it.getOutputStream()
+                            o.write("HTTP/1.1 206 P\r\nContent-Range: bytes $a-$b/$size\r\nContent-Length: ${b.toLong() - a.toLong() + 1}\r\n\r\n".toByteArray())
+                            it.tcpNoDelay = true
+                            val began = System.nanoTime()
+                            var sent = 0L
+                            while (true) {
+                                val due = 1 + (System.nanoTime() - began) / 1_000_000 * rate / 1000 - sent
+                                if (due > 0) { o.write(ByteArray(due.toInt())); o.flush(); sent += due }
+                                Thread.sleep(5)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return "http://127.0.0.1:${s.localPort}"
+    }
+
     private fun refusing() = serve { "401 Unauthorized" to ByteArray(0) }
 
     /** The link: each request goes to the next of [servers]. */
@@ -91,6 +121,31 @@ class TorrentServersTest {
         assertNull(pick(pool(film(5_000)), giveUpMs = 500))
         assertNull(pick(pool(film(5_000)), alive = { false }))
         assertTrue((System.nanoTime() - t) / 1_000_000 < 3_000)
+    }
+
+    @Test
+    fun scoutingFindsTheFasterOfTheOthers() {
+        val current = film()
+        val fast = paced(100_000)
+        val best = TorrentServers.scout(pool(current, paced(10_000), fast), emptyMap(), "$current/stream", 1_000, 1_000_000, client, 600)
+        assertEquals("$fast/stream", best?.url)
+        assertTrue("${best!!.rate}", best.rate in 60_000..140_000)
+    }
+
+    @Test
+    fun scoutingSkipsTheCurrentServerAndRefusals() {
+        val current = film()
+        assertNull(TorrentServers.scout(pool(current, refusing()), emptyMap(), "$current/stream", 0, 1_000_000, client, 300))
+    }
+
+    @Test
+    fun slowOnlyWhenTheReserveRunsOut() {
+        val need = 1_000_000L
+        assertTrue(Prefetch.tooSlow(700_000, need, 5 * need))
+        assertTrue(Prefetch.tooSlow(1_050_000, need, 5 * need))
+        assertFalse(Prefetch.tooSlow(1_300_000, need, 5 * need))
+        assertFalse(Prefetch.tooSlow(700_000, need, 90 * need))
+        assertFalse(Prefetch.tooSlow(0, 0, 0))
     }
 
     @Test

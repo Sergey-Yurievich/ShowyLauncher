@@ -33,7 +33,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 @OptIn(UnstableApi::class)
 class Prefetch private constructor(
-    private var url: String,
+    @Volatile private var url: String,
     /** The link that leads to another server when [url]'s fails ([TorrentServers]); null when there is only the one. */
     private val pool: String?,
     private val headers: Map<String, String>,
@@ -63,6 +63,9 @@ class Prefetch private constructor(
     @Volatile var moving = false
         private set
 
+    /** Bytes a second the film needs, once the player knows its length; 0 before that. */
+    @Volatile var need = 0L
+
     /** Where the bytes on disk that run unbroken from [pos] end: [pos] itself when it isn't down, [length] when it all is. */
     fun downFrom(pos: Long): Long = synchronized(lock) { have.firstMissing(pos) }
 
@@ -86,6 +89,7 @@ class Prefetch private constructor(
 
     init {
         Thread(::run, "prefetch").apply { isDaemon = true }.start()
+        pool?.let { p -> Thread({ watch(p) }, "prefetch-watch").apply { isDaemon = true }.start() }
     }
 
     /** Stops the download without waiting for it; its thread then deletes the files. */
@@ -176,6 +180,49 @@ class Prefetch private constructor(
             return true
         } finally {
             moving = false
+        }
+    }
+
+    /**
+     * Servers differ tenfold on the same torrent. While this one brings less than the film needs and little is in
+     * reserve, others are timed beside it, and the download goes over to one that is clearly faster. The film goes on
+     * from the reserve meanwhile.
+     */
+    private fun watch(pool: String) {
+        val samples = ArrayDeque<Pair<Long, Long>>()
+        var next = 0L
+        var rest = SCOUT_REST_MS
+        fun rate(): Long = samples.run { (last().second - first().second) * 1000 / maxOf(1L, last().first - first().first) }
+        while (true) {
+            Thread.sleep(2_000)
+            val now = SystemClock.uptimeMillis()
+            val (busy, pos, reserve) = synchronized(lock) {
+                if (closed) return
+                Triple(call != null && !moving, at, have.firstMissing(reader) - reader)
+            }
+            // A seek, a retry: the next stretch is timed from its start.
+            if (!busy) { samples.clear(); continue }
+            samples.addLast(now to received.get())
+            while (now - samples.first().first > 20_000) samples.removeFirst()
+            if (now - samples.first().first < 12_000 || now < next || length - pos < (256L shl 20)) continue
+            if (!tooSlow(rate(), need, reserve)) continue
+            val mine = rate()
+            Log.i("homescreen", "prefetch: ${mine / 125_000} of ${need / 125_000} Mbit/s, asking other servers")
+            val before = received.get()
+            val from = url
+            val other = TorrentServers.scout(pool, headers, from, pos + mine * 20, length) { synchronized(lock) { !closed } && url == from }
+            val took = SystemClock.uptimeMillis() - now
+            val meanwhile = (received.get() - before) * 1000 / maxOf(1L, took)
+            samples.clear()
+            next = SystemClock.uptimeMillis() + rest
+            // Each time there is less to hope for, and the servers have others to serve.
+            rest = minOf(rest * 2, 10 * 60_000L)
+            if (other == null || other.rate < maxOf(mine, meanwhile) * 13 / 10) continue
+            val c = synchronized(lock) {
+                if (closed || url != from) null else { url = other.url; call.also { cut = it != null; call = null } }
+            }
+            Log.i("homescreen", "prefetch: over to the faster server")
+            c?.cancel()
         }
     }
 
@@ -356,6 +403,11 @@ class Prefetch private constructor(
         /** Past this much ahead of the player the download keeps to [CALM_RATE] bytes a second (20 Mbit/s). */
         private const val CALM = 1L shl 30
         private const val CALM_RATE = 2_500_000L
+        private const val SCOUT_REST_MS = 60_000L
+
+        /** Whether a download at [rate] bytes a second lets a film that needs [need] run dry, with [reserve] bytes ahead. */
+        internal fun tooSlow(rate: Long, need: Long, reserve: Long): Boolean =
+            need > 0 && rate < need * 23 / 20 && reserve < need * 60
         private val stream: OkHttpClient by lazy { Net.client.newBuilder().cache(null).readTimeout(30, TimeUnit.SECONDS).build() }
 
         /**

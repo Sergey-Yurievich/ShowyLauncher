@@ -208,6 +208,7 @@ class PlayerActivity : ComponentActivity(), PlayerControls.Host {
                 while (true) {
                     val now = SystemClock.uptimeMillis()
                     controls.tick(now)
+                    prefetch?.let { p -> if (duration > 0) p.need = p.length * 1000 / duration }
                     // Also now and then: if the process is killed under the player, «Продолжить» is no more than a minute behind.
                     if (now - reported > 60_000 && player.isPlaying) { report(); reported = now }
                     delay(250)

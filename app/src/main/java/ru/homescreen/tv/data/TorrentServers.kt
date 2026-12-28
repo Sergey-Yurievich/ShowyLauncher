@@ -25,6 +25,29 @@ object TorrentServers {
     /** Reads wait longer than usual: a torrent's far places are slow to come. */
     val client: OkHttpClient by lazy { Net.client.newBuilder().cache(null).readTimeout(60, TimeUnit.SECONDS).build() }
 
+    /** A server and how fast it really sends, bytes a second. */
+    data class Rated(val url: String, val rate: Long)
+
+    private const val SCOUTS = 2
+    private const val SCOUT_BYTES = 128L shl 20
+    private const val SCOUT_WAIT_MS = 45_000L
+    private const val SCOUT_MS = 8_000L
+
+    /**
+     * How fast other servers than [current] send the file from [from] on: the fastest of a couple tried, or null. Each is
+     * timed from its first bytes, since collecting the torrent is waited for only once. Blocking.
+     */
+    fun scout(
+        url: String, headers: Map<String, String>, current: String, from: Long, size: Long,
+        client: OkHttpClient = this.client, measureMs: Long = SCOUT_MS, alive: () -> Boolean = { true },
+    ): Rated? {
+        val race = Race(url, headers, from, size, client)
+        val began = System.nanoTime()
+        val best = race.scout(host(current), measureMs) { alive() && (System.nanoTime() - began) / 1_000_000 < SCOUT_WAIT_MS }
+        Log.i("homescreen", "torrent: scouted ${best?.let { "${host(it.url)} ${it.rate / 125_000} Mbit/s" } ?: "nobody"}")
+        return best
+    }
+
     fun isTorrent(url: String): Boolean = "/lite/pidtor/" in url.substringBefore('?')
 
     /**
@@ -54,11 +77,13 @@ object TorrentServers {
         /** Servers a lane waits for now, and all that have been tried. */
         private val busy = HashSet<String>()
         private val tried = HashSet<String>()
-        private var lanes = LANES
+        private var lanes = 0
+        private val rated = ArrayList<Rated>()
         private var over = false
         private var won: Picked? = null
 
         fun run(goOn: () -> Boolean): Picked? {
+            lanes = LANES
             repeat(LANES) { Thread(::lane, "torrent-$it").apply { isDaemon = true }.start() }
             try {
                 synchronized(lock) {
@@ -68,6 +93,48 @@ object TorrentServers {
             } finally {
                 val left = synchronized(lock) { over = true; lock.notifyAll(); calls.toList() }
                 left.forEach { it.cancel() }
+            }
+        }
+
+        fun scout(current: String, measureMs: Long, goOn: () -> Boolean): Rated? {
+            lanes = SCOUTS
+            tried += current
+            busy += current
+            repeat(SCOUTS) { Thread({ measure(measureMs) }, "scout-$it").apply { isDaemon = true }.start() }
+            try {
+                synchronized(lock) {
+                    while (lanes > 0 && goOn()) lock.wait(200)
+                    return rated.maxByOrNull { it.rate }
+                }
+            } finally {
+                val left = synchronized(lock) { over = true; calls.toList() }
+                left.forEach { it.cancel() }
+            }
+        }
+
+        private fun measure(ms: Long) {
+            try {
+                val direct = locate()
+                val rate = call(client, direct, "bytes=$from-${minOf(from + SCOUT_BYTES, size) - 1}") { r ->
+                    if (r.code != 206 || Prefetch.contentRange(r.header("Content-Range")) != from to size) throw IOException("HTTP ${r.code}")
+                    val src = r.body?.source() ?: throw IOException("no body")
+                    val buf = ByteArray(64 * 1024)
+                    // The first bytes end the wait for the torrent and are not counted.
+                    src.require(1)
+                    val began = System.nanoTime()
+                    var got = 0L
+                    while ((System.nanoTime() - began) / 1_000_000 < ms) {
+                        val n = src.read(buf)
+                        if (n < 0) break
+                        got += n
+                    }
+                    got * 1_000_000_000 / maxOf(1, System.nanoTime() - began)
+                }
+                synchronized(lock) { if (!over) rated += Rated(direct, rate) }
+            } catch (e: IOException) {
+                if (!synchronized(lock) { over }) Log.w("homescreen", "torrent: scout: $e")
+            } finally {
+                synchronized(lock) { lanes--; lock.notifyAll() }
             }
         }
 
