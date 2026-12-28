@@ -158,7 +158,7 @@ private fun WeatherIcon(w: Weather?, modifier: Modifier) {
 @Composable
 private fun Tabs(nav: Nav, active: Boolean, modifier: Modifier) {
     val items = listOf(TopItem.HOME to Tab.HOME.label, TopItem.MOVIES to Tab.MOVIES.label, TopItem.SERIES to Tab.SERIES.label,
-        TopItem.APPS to Tab.APPS.label, TopItem.SEARCH to "", TopItem.BOOKMARKS to "")
+        TopItem.APPS to Tab.APPS.label, TopItem.SEARCH to "", TopItem.BOOKMARKS to "", TopItem.HISTORY to "")
     Row(modifier.fillMaxHeight(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(44.u)) {
         for ((item, label) in items) {
             val focused = active && nav.top == item
@@ -168,7 +168,13 @@ private fun Tabs(nav: Nav, active: Boolean, modifier: Modifier) {
             val scale by animateFloatAsState(if (focused) FocusSpec.CONTROL else 1f, spring(0.55f, Spring.StiffnessMedium), label = "tsc")
             val line = animateFloatAsState(if (focused) 1f else if (current) 0.5f else 0f, spring(0.6f, Spring.StiffnessMediumLow), label = "tl")
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.graphicsLayer { scaleX = scale; scaleY = scale }) {
-                if (label.isEmpty()) Ico(if (item == TopItem.SEARCH) Icons.Search else Icons.Bookmark, 30.u, color, Modifier.padding(vertical = 2.u))
+                val icon = when (item) {
+                    TopItem.SEARCH -> Icons.Search
+                    TopItem.BOOKMARKS -> Icons.Bookmark
+                    TopItem.HISTORY -> Icons.History
+                    else -> null
+                }
+                if (icon != null) Ico(icon, 30.u, color, Modifier.padding(vertical = 2.u))
                 else BasicText(label, style = text(Type.BODY, if (current || focused) 600 else 500, color).merge(TextStyle(shadow = TextShadow)))
                 Spacer(Modifier.height(8.u))
                 Box(Modifier.width(28.u).height(4.u).drawBehind {

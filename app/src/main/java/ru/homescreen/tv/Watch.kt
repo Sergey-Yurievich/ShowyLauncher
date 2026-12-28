@@ -501,6 +501,13 @@ class WatchSession(
         val ok = launch(PlayerActivity.intent()) { code, data ->
             Playback.current = null
             val k = data?.getIntExtra("item", at) ?: at
+            if (code == 4 && data?.getBooleanExtra("collected", true) == false) {
+                history.restore(title.key, before)
+                note = "Серверы не собрали эту раздачу. Попробуйте ещё раз или другую."
+                marks++
+                onPlayed()
+                return@launch
+            }
             // Media3 has no reader for some containers ViMu opens (Blu-ray's M2TS, say): the file goes there, with one subtitle track.
             if (code == 4 && data?.getBooleanExtra("opened", true) == false) {
                 history.restore(title.key, before)

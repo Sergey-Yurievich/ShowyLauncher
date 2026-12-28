@@ -14,6 +14,7 @@ class PlayerControlsTest {
         override val buffered get() = position
         override val loadedTo: Long? = null
         override val speed = 0L
+        override val collecting = false
         var on = true
         override val playing get() = on
         val seeks = ArrayList<Long>()

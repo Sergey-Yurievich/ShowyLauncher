@@ -340,6 +340,7 @@ private class Actions(
             }
             TopItem.SEARCH -> search()
             TopItem.BOOKMARKS -> if (vm.openBookmarks()) { nav.gridIdx = 0; nav.layer = Layer.GRID } else nav.toast = "Закладок пока нет"
+            TopItem.HISTORY -> if (vm.openHistory()) { nav.gridIdx = 0; nav.layer = Layer.GRID } else nav.toast = "Вы пока ничего не смотрели"
             TopItem.YOUTUBE -> if (!Apps.launchPackage(ctx, YOUTUBE)) nav.toast = "YouTube не установлен"
             TopItem.CONSOLE -> console?.let { if (!Inputs.open(ctx, it)) nav.toast = "Не удалось переключить вход" }
             TopItem.INPUTS -> { nav.layer = Layer.INPUTS; nav.inputIdx = 0 }
@@ -529,6 +530,8 @@ private class Actions(
             }
             vm.closeWatch()
             nav.layer = nav.watchFrom
+            // Played from the history, the title is now its first: the focus goes with it.
+            if (nav.layer == Layer.GRID) vm.grid.indexOfFirst { it.key == w.title.key }.takeIf { it >= 0 }?.let { nav.gridIdx = it }
             fitGrid()
             return true
         }

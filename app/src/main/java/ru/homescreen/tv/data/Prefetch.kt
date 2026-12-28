@@ -20,6 +20,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.io.RandomAccessFile
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
@@ -32,7 +33,9 @@ import java.util.concurrent.atomic.AtomicLong
  */
 @OptIn(UnstableApi::class)
 class Prefetch private constructor(
-    private val url: String,
+    private var url: String,
+    /** The link that leads to another server when [url]'s fails ([TorrentServers]); null when there is only the one. */
+    private val pool: String?,
     private val headers: Map<String, String>,
     private val dir: File,
     val length: Long,
@@ -55,6 +58,10 @@ class Prefetch private constructor(
     private var cut = false
     /** Downloads failed in a row without a byte in between; the download thread's own. */
     private var fails = 0
+
+    /** Another torrent server is being looked for. */
+    @Volatile var moving = false
+        private set
 
     /** Where the bytes on disk that run unbroken from [pos] end: [pos] itself when it isn't down, [length] when it all is. */
     fun downFrom(pos: Long): Long = synchronized(lock) { have.firstMissing(pos) }
@@ -135,10 +142,12 @@ class Prefetch private constructor(
                     if (wasCut) continue
                     fails++
                     Log.w("homescreen", "prefetch: at $start, try $fails: $e")
+                    // A dropped connection is worth one more try there; a refusal or half a minute of silence is not.
+                    val moved = pool != null && (e is WrongAnswer || e is SocketTimeoutException || fails % 2 == 0) && move(pool, start)
                     // The player gives up only after the stream has failed for a while: a torrent's peers come and go.
                     synchronized(lock) {
-                        if (fails >= 6) { failure = e as? IOException ?: IOException(e); lock.notifyAll() }
-                        if (!closed) lock.wait(minOf(fails * 1000L, 5000L))
+                        if (fails >= 6 && !moved) { failure = e as? IOException ?: IOException(e); lock.notifyAll() }
+                        if (!closed && !moved) lock.wait(minOf(fails * 1000L, 5000L))
                     }
                 }
             }
@@ -156,6 +165,23 @@ class Prefetch private constructor(
         }
     }
 
+    /** Goes over to a server of [pool] that has the file at [start]; false when there is none, or the player went elsewhere. */
+    private fun move(pool: String, start: Long): Boolean {
+        moving = true
+        try {
+            val to = TorrentServers.pick(pool, headers, start, length) {
+                synchronized(lock) { !closed && have.firstMissing(reader).let { it >= start && it - start <= SLACK } }
+            } ?: return false
+            url = to.url
+            return true
+        } finally {
+            moving = false
+        }
+    }
+
+    /** The server answered, but not with this file's bytes: asking it again is no use. */
+    private class WrongAnswer(what: String) : IOException(what)
+
     /** Streams from [start] until the player wants something else, the window is full or the stream meets what is there. */
     private fun download(start: Long) {
         val b = Request.Builder().url(url).header("Range", "bytes=$start-")
@@ -168,9 +194,9 @@ class Prefetch private constructor(
         try {
             c.execute().use { r ->
                 if (r.code == 206) {
-                    val (from, size) = contentRange(r.header("Content-Range")) ?: throw IOException("no Content-Range at $start")
-                    if (from != start || size >= 0 && size != length) throw IOException("got $from of $size at $start")
-                } else if (!(r.code == 200 && start == 0L)) throw IOException("HTTP ${r.code} at $start")
+                    val (from, size) = contentRange(r.header("Content-Range")) ?: throw WrongAnswer("no Content-Range at $start")
+                    if (from != start || size >= 0 && size != length) throw WrongAnswer("got $from of $size at $start")
+                } else if (!(r.code == 200 && start == 0L)) throw WrongAnswer("HTTP ${r.code} at $start")
                 val src = r.body?.byteStream() ?: throw IOException("no body")
                 val buf = ByteArray(256 * 1024)
                 var pos = start
@@ -348,6 +374,11 @@ class Prefetch private constructor(
             }.onFailure { why = "$it" }.getOrNull()
             Log.i("homescreen", "prefetch: ${if (size == null) "no ranges ($why)" else "$size bytes"}")
             if (size == null || size <= 0) return null
+            return open(dir, url, null, headers, size)
+        }
+
+        /** [open] for a file whose size is known; [pool] as in the class. Null when the disk has no room. */
+        fun open(dir: File, url: String, pool: String?, headers: Map<String, String>, size: Long): Prefetch? {
             // Known before the folder exists, so a [sweep] running meanwhile leaves it.
             synchronized(live) { live += dir }
             dir.mkdirs()
@@ -359,7 +390,7 @@ class Prefetch private constructor(
                 synchronized(live) { live -= dir }
                 return null
             }
-            return Prefetch(url, headers, dir, size, ahead, minOf(room, ahead + (1L shl 30)))
+            return Prefetch(url, pool, headers, dir, size, ahead, minOf(room, ahead + (1L shl 30)))
         }
 
         /** Folders of files this process plays; [sweep] leaves them. */

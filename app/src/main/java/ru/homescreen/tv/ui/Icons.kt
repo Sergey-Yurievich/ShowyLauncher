@@ -42,6 +42,7 @@ object Icons {
     val Mic = build("mic", "M12 3.5a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0v-5a3 3 0 0 1 3-3z" to true, "M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" to true)
     val Bookmark = build("bookmark", "M7 3.5h10a1 1 0 0 1 1 1V21l-6-4-6 4V4.5a1 1 0 0 1 1-1z" to true)
     val BookmarkOn = build("bookmark_on", "M7 3.5h10a1 1 0 0 1 1 1V21l-6-4-6 4V4.5a1 1 0 0 1 1-1z" to false)
+    val History = build("history", "M4 5v6h6" to true, "M5.2 15a7.5 7.5 0 1 0 1.6-7.8L4 11" to true, "M12.2 8.2v4.3l2.8 1.7" to true)
     val Down = build("down", "M6 9.5l6 6 6-6" to true)
     val Subtitles = build("subtitles", "M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z" to true, "M7 11.5h6M15 11.5h2M7 15h3M12 15h5" to true)
     val Refresh = build("refresh", "M21.35 5.2v5.1h-5.1" to true, "M19.22 14.55a7.65 7.65 0 1 1-1.8-7.96l3.93 3.71" to true)

@@ -30,6 +30,8 @@ class PlayerControls(private val host: Host, val playback: Playback) {
         val loadedTo: Long?
         /** How fast that download goes, bits per second; 0 when it isn't running. */
         val speed: Long
+        /** The torrent servers are being asked for the file. */
+        val collecting: Boolean
         val playing: Boolean
         fun seekTo(ms: Long)
         fun setPlaying(on: Boolean)
@@ -74,6 +76,10 @@ class PlayerControls(private val host: Host, val playback: Playback) {
         private set
     /** An episode's link is being asked for, or the stream is filling up. */
     var loading by mutableStateOf(true)
+    /** The torrent servers have kept the viewer waiting for a couple of seconds: the spinner says so. */
+    var collecting by mutableStateOf(false)
+        private set
+    private var collectingFrom = 0L
 
     /** Where ← → have got to; applied a moment after the last press. */
     var seekTarget by mutableStateOf<Long?>(null)
@@ -188,6 +194,8 @@ class PlayerControls(private val host: Host, val playback: Playback) {
         buffered = host.buffered
         loadedTo = host.loadedTo
         speed = host.speed
+        if (!host.collecting) collectingFrom = 0L else if (collectingFrom == 0L) collectingFrom = now
+        collecting = collectingFrom != 0L && now - collectingFrom > 2_000
         playing = host.playing
         if (seekTarget != null && now >= seekApplyAt) applySeek(now)
         if ((mode == Mode.PANEL && playing) || mode == Mode.SEEK) if (now >= hideAt && seekTarget == null) {

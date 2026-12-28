@@ -55,12 +55,15 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import ru.homescreen.tv.data.Net
 import ru.homescreen.tv.data.PlayerPrefs
 import ru.homescreen.tv.data.Prefetch
 import ru.homescreen.tv.data.Segments
 import ru.homescreen.tv.data.Subs
+import ru.homescreen.tv.data.TorrentServers
 import ru.homescreen.tv.data.await
 import ru.homescreen.tv.ui.LocalScale
 import ru.homescreen.tv.ui.LocalScaleHolder
@@ -84,6 +87,9 @@ class PlayerActivity : ComponentActivity(), PlayerControls.Host {
     private var current: Playback.Opened? = null
     /** The file being downloaded to disk ahead of the player; null for HLS and servers without ranges. */
     @Volatile private var prefetch: Prefetch? = null
+    /** A torrent server for the file is being looked for; [collected] is false when none was found. */
+    @Volatile private var picking = false
+    private var collected = true
     private var loadJob: Job? = null
     /** Some file got as far as playing: an error after that is not Media3 failing to read it. */
     private var opened = false
@@ -233,14 +239,24 @@ class PlayerActivity : ComponentActivity(), PlayerControls.Host {
             player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_AUDIO).build()
             val old = prefetch
             var opening: Prefetch? = null
+            var link = o.url
+            val torrent = TorrentServers.isTorrent(o.url)
+            var dead = false
             val (hls, subs, disk) = try {
                 coroutineScope {
-                    val h = async { isHls(o.url, o.headers) }
+                    val h = async { !torrent && isHls(o.url, o.headers) }
                     val t = async { sideload(o.subtitles) }
                     // Asked alongside: a torrent's first answer can take seconds.
                     val d = async(Dispatchers.IO) {
-                        if (h.await()) null
-                        else Prefetch.open(File(cacheDir, "video/${SystemClock.uptimeMillis()}"), o.url, o.headers).also { opening = it }
+                        val dir = File(cacheDir, "video/${SystemClock.uptimeMillis()}")
+                        if (torrent) {
+                            picking = true
+                            val s = try { TorrentServers.pick(o.url, o.headers) { isActive } } finally { picking = false }
+                            ensureActive()
+                            if (s == null) { dead = true; null }
+                            else { link = s.url; Prefetch.open(dir, s.url, o.url, o.headers, s.size).also { opening = it } }
+                        } else if (h.await()) null
+                        else Prefetch.open(dir, o.url, o.headers).also { opening = it }
                     }
                     Triple(h.await(), t.await(), d.await())
                 }
@@ -249,12 +265,13 @@ class PlayerActivity : ComponentActivity(), PlayerControls.Host {
                 opening?.close()
                 throw e
             }
+            if (dead) { collected = false; done(4); return@launch }
             prefetch = disk
-            val item = MediaItem.Builder().setUri(o.url).setSubtitleConfigurations(subs)
+            val item = MediaItem.Builder().setUri(link).setSubtitleConfigurations(subs)
                 .apply { if (hls) setMimeType(MimeTypes.APPLICATION_M3U8) }.build()
             // The sideloaded subtitles are files in the cache: plain file:// next to the stream's http(s).
             val net = if (disk != null) DataSource.Factory { Prefetch.Source(disk) }
-                else OkHttpDataSource.Factory(Net.client).setDefaultRequestProperties(o.headers)
+                else OkHttpDataSource.Factory(if (torrent) TorrentServers.client else Net.client).setDefaultRequestProperties(o.headers)
             val data = DefaultDataSource.Factory(this@PlayerActivity, net)
             player.setMediaSource(DefaultMediaSourceFactory(data).createMediaSource(item), o.startMs)
             player.prepare()
@@ -348,6 +365,7 @@ class PlayerActivity : ComponentActivity(), PlayerControls.Host {
             return if (end >= p.length) d else (d * (end.toDouble() / p.length)).toLong()
         }
     override val speed: Long get() = prefetch?.speed ?: 0L
+    override val collecting: Boolean get() = picking || prefetch?.moving == true
     override val playing: Boolean get() = player.playWhenReady
 
     override fun seekTo(ms: Long) = player.seekTo(ms)
@@ -426,7 +444,7 @@ class PlayerActivity : ComponentActivity(), PlayerControls.Host {
     }
 
     private fun answer(code: Int) {
-        setResult(code, Intent().putExtra("opened", opened).putExtra("item", controls.index)
+        setResult(code, Intent().putExtra("opened", opened).putExtra("collected", collected).putExtra("item", controls.index)
             .putExtra("position", player.currentPosition.toInt()).putExtra("duration", duration.toInt()))
     }
 

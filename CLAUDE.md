@@ -73,7 +73,7 @@ Showy кодом в @showybot, проверяет кнопки пульта. П�
   `data/Html.kt`, `data/Rch.kt` — клиент Showy (Lampac); `data/Tmdb.kt`, `data/Catalog.kt` — TMDB и подборки;
   `PlayerActivity.kt` + `PlayerControls.kt` + `ui/PlayerScreen.kt` — встроенный плеер (Media3: две строки
   субтитров, меню, серии, заставки через `data/Segments.kt` / TheIntroDB; что играть — `Playback.current` из
-  `Watch.kt`, ViMu — только если Media3 не прочитал файл); `VoiceInput.kt` — голосовой поиск (служба распознавания katniss); `Assistant.kt` — роль помощника (кнопка
+  `Watch.kt`, ViMu — только если Media3 не прочитал файл); `data/TorrentServers.kt` — выбор сервера для ShowyTor (ссылка каждый раз ведёт на случайный), `data/Prefetch.kt` — закачка фильма на диск вперёд плеера; `VoiceInput.kt` — голосовой поиск (служба распознавания katniss); `Assistant.kt` — роль помощника (кнопка
   микрофона); `KeysService.kt` — кнопки «Настройки» и «Источник»; `data/Sync.kt` — общая история связанных ТВ
   (UDP 47123 — объявления, TCP 47124 — обмен; ключ группы через ECDH, данные AES-GCM; слияние записей по времени в
   `History.merge` / `Bookmarks.merge`).

@@ -20,8 +20,8 @@ enum class Layer { NONE, INPUTS, SETTINGS, GRID, WATCH, SEARCH, MENU, PERSON }
 /** A line of the long-press menu. */
 class MenuItem(val label: String, val icon: ImageVector?, val run: () -> Unit)
 
-/** Top bar items, left to right: four tabs, search and bookmarks, then the round buttons (the console's only when one is plugged in). */
-enum class TopItem { HOME, MOVIES, SERIES, APPS, SEARCH, BOOKMARKS, YOUTUBE, CONSOLE, INPUTS, SETTINGS }
+/** Top bar items, left to right: four tabs, search, bookmarks and history, then the round buttons (the console's only when one is plugged in). */
+enum class TopItem { HOME, MOVIES, SERIES, APPS, SEARCH, BOOKMARKS, HISTORY, YOUTUBE, CONSOLE, INPUTS, SETTINGS }
 
 /**
  * Where the remote's focus is. Kept as plain state instead of Compose focus: D-pad moves are then exact (Up/Down move

@@ -112,6 +112,24 @@ class History(context: Context) {
         return out.sortedByDescending { it.time }.take(20)
     }
 
+    /**
+     * Everything played, most recent first, for «История просмотров»: films watched to the end and titles taken out of
+     * «Продолжить» stay here. A first start that failed ([restore]) leaves an empty record behind: it is not shown.
+     */
+    @Synchronized
+    fun watched(limit: Int = 200): List<Title> {
+        val titles = obj("titles")
+        val removed = obj("removed")
+        val out = ArrayList<Pair<Title, Long>>()
+        titles.keys().forEach { k ->
+            val o = titles.optJSONObject(k) ?: return@forEach
+            val empty = o.optLong("p") == 0L && o.optLong("d") == 0L && !o.optBoolean("x")
+            if (empty && removed.optLong(k, -1) >= o.optLong("t")) return@forEach
+            out += Store.titleFromJson(o.optJSONObject("title") ?: return@forEach) to o.optLong("t")
+        }
+        return out.sortedByDescending { it.second }.take(limit).map { it.first }
+    }
+
     // ---------- Linked TVs ----------
 
     @Synchronized

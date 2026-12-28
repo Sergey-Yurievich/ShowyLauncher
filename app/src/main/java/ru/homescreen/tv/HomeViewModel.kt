@@ -132,6 +132,9 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     private var ownContinue: Set<String> = emptySet()
     var bookmarks by mutableStateOf(bookmarkStore.all())
         private set
+    /** Everything played here or on a linked TV, the latest first: «История просмотров». */
+    var watched by mutableStateOf(history.watched())
+        private set
     /** The episode last played of each series in the history, for «Новая серия». */
     private var watchedEpisode: Map<String, Pair<Int, Int>> = emptyMap()
     /** When each followed series last had its details fetched afresh. */
@@ -228,6 +231,8 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         watchedEpisode = entries.filter { it.title.media == Media.TV }.associate { it.title.key to (it.season to it.episode) }
         continueTiles = (own + lampaContinue).distinctBy { it.title.key }
         continueTiles.forEach { requestDetails(it.title) }
+        watched = history.watched()
+        if (gridOwn == OwnGrid.HISTORY) fillOwnGrid()
         refreshFollowed()
     }
 
@@ -247,7 +252,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         if (a || b) viewModelScope.launch {
             bookmarks = bookmarkStore.all()
             refreshContinue()
-            if (gridOfBookmarks) fillBookmarksGrid()
+            if (gridOwn == OwnGrid.BOOKMARKS) fillOwnGrid()
             watch?.refresh()
         }
         return a || b
@@ -289,7 +294,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         bookmarks = bookmarkStore.all()
         requestDetails(t)
         refreshFollowed()
-        if (gridOfBookmarks) fillBookmarksGrid()
+        if (gridOwn == OwnGrid.BOOKMARKS) fillOwnGrid()
     }
 
     /**
@@ -525,6 +530,11 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         return if (list.isEmpty()) null else Row("continue", "Продолжить просмотр", RowKind.WIDE, list)
     }
 
+    private fun historyRow(): Row? {
+        if (watched.isEmpty()) return null
+        return Row(HISTORY, "История просмотров", RowKind.POSTER, watched.take(20).map { TitleTile(it) } + MoreTile(HISTORY))
+    }
+
     /** «Жанры»: one low tile per genre, coloured, with the poster of its most popular title. */
     private fun genresRow(media: Media): Row {
         val list = if (media == Media.TV) Catalog.TV_GENRES else Catalog.MOVIE_GENRES
@@ -562,6 +572,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             cat("new_eps"),
             collectionsRow(),
             cat("digital", score = true),
+            historyRow(),
             if (apps.isEmpty()) null else Row("apps", "Приложения", RowKind.APP, apps.take(6).map { AppTile(it) }),
         )
         Tab.MOVIES -> listOfNotNull(
@@ -593,13 +604,16 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     var gridLoading by mutableStateOf(false)
         private set
 
-    /** The grid holds the bookmarks (the top bar's icon) rather than a feed: it follows them as they change. */
-    private var gridOfBookmarks = false
+    private enum class OwnGrid { BOOKMARKS, HISTORY }
+
+    /** The grid holds the bookmarks or the history (the top bar's icons) rather than a feed: it follows them as they change. */
+    private var gridOwn: OwnGrid? = null
 
     fun openGrid(categoryId: String) {
+        if (categoryId == HISTORY) { openHistory(); return }
         val c = categories[categoryId] ?: return
         gridJob?.cancel()
-        gridOfBookmarks = false
+        gridOwn = null
         gridTitle = c.title
         gridCat = c; gridFeed = null; gridPage = 0; gridMore = true
         grid.clear(); gridKeys.clear()
@@ -611,18 +625,32 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     /** «Закладки» in the grid, newest first; false when there are none. */
     fun openBookmarks(): Boolean {
         if (bookmarks.isEmpty()) return false
-        gridJob?.cancel()
-        gridOfBookmarks = true
-        gridTitle = "Закладки"
-        gridCat = null; gridMore = false
-        fillBookmarksGrid()
+        openOwnGrid(OwnGrid.BOOKMARKS, "Закладки")
         bookmarks.forEach(::requestDetails)
         return true
     }
 
-    private fun fillBookmarksGrid() {
+    /** «История просмотров» in the grid, the latest first; false when nothing was played yet. */
+    fun openHistory(): Boolean {
+        if (watched.isEmpty()) return false
+        openOwnGrid(OwnGrid.HISTORY, "История просмотров")
+        return true
+    }
+
+    private fun openOwnGrid(what: OwnGrid, title: String) {
+        gridJob?.cancel()
+        gridOwn = what
+        gridTitle = title
+        gridCat = null; gridMore = false
+        fillOwnGrid()
+    }
+
+    private fun fillOwnGrid() {
+        val list = if (gridOwn == OwnGrid.HISTORY) watched else bookmarks
+        // Unchanged (every return to Home comes here): the grid is left alone.
+        if (list.map { it.key } == grid.map { it.key }) return
         grid.clear(); gridKeys.clear()
-        bookmarks.forEach(::addToGrid)
+        list.forEach(::addToGrid)
     }
 
     /** Called as the focus moves: within two rows of the end, the next page is fetched. */
@@ -673,6 +701,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
+        private const val HISTORY = "history"
         /** Refresh order: what Home shows first. */
         private val ORDER = listOf(
             "trend_all", "new_eps", "digital", "trend_movie", "trend_tv", "season", "short", "real", "mini", "family",

@@ -86,6 +86,7 @@ fun PlayerScreen(c: PlayerControls, view: PlayerView) {
         Fade(c.mode == Mode.NONE && c.skip != null && !c.nextShown) { skip[0]?.let { SkipPrompt(c, it) } }
         Fade(c.mode == Mode.NONE && c.nextShown) { NextCard(c) }
         Fade(c.loading) { Spinner() }
+        Fade(c.loading && c.collecting) { Collecting() }
         val toast = remember { arrayOf("") }
         c.toast?.let { toast[0] = it }
         Fade(c.toast != null) { Toast(toast[0]) }
@@ -595,6 +596,14 @@ private fun Spinner() {
         Canvas(Modifier.size(72.u).graphicsLayer { rotationZ = a }) {
             drawArc(Color(0xE6F4F5F7), 0f, 270f, false, style = Stroke(width = width.toPx(), cap = StrokeCap.Round))
         }
+    }
+}
+
+/** Under the spinner while a torrent has no server ready: the wait can take half a minute. */
+@Composable
+private fun Collecting() {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        BasicText("Сервер собирает раздачу…", Modifier.graphicsLayer { translationY = 90f * LocalScaleHolder.px }, style = text(Type.BODY, 500, Colors.Fg))
     }
 }
 
