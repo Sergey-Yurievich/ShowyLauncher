@@ -238,7 +238,7 @@ class WatchSession(
         voices = emptyList(); voice = -1
         files = emptyList(); similar = emptyList()
         val q = query ?: return
-        open(s.url + (if ('?' in s.url) "&" else "?") + Showy.params(q))
+        open { Showy.firstPage(s.url, q) }
     }
 
     fun selectSeason(i: Int) {
@@ -268,13 +268,16 @@ class WatchSession(
      * Loads a page and follows it down to files: the remembered (or first) season, then the remembered voice. [back]
      * is the list to return to (and the row to focus) when the page brings nothing.
      */
-    private fun open(url: String, timeoutSec: Long = 15, back: Pair<List<Showy.Item>, Int>? = null) {
+    private fun open(url: String, timeoutSec: Long = 15, back: Pair<List<Showy.Item>, Int>? = null) =
+        open(back) { Showy.page(url, timeoutSec) }
+
+    private fun open(back: Pair<List<Showy.Item>, Int>? = null, first: suspend () -> Showy.Page) {
         pageJob?.cancel()
         pageJob = scope.launch {
             busy = true
             note = ""
             val answered = try {
-                var page = Showy.page(url, timeoutSec)
+                var page = first()
                 var followedVoice = false
                 for (step in 0 until 4) {
                     if (page.files.isEmpty() && page.similar.isNotEmpty()) {

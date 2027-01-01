@@ -3,6 +3,8 @@ package ru.homescreen.tv.data
 import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import okhttp3.CacheControl
 import okhttp3.MediaType.Companion.toMediaType
@@ -323,6 +325,42 @@ object Showy {
         fun sameYear(year: String): List<Item> {
             val y = year.toIntOrNull() ?: return emptyList()
             return similar.filter { s -> s.year.toIntOrNull()?.let { kotlin.math.abs(it - y) <= 1 } == true }
+        }
+
+        /** This page and what only [other] has: the same torrent has the same link path, its trackers may differ. */
+        operator fun plus(other: Page) =
+            Page((items + other.items).distinctBy<Item, Any> { it.url.substringBefore('?').ifEmpty { it } }, voices.ifEmpty { other.voices })
+    }
+
+    /**
+     * ShowyTor looks a film up by its original title alone when there is one, and misses the torrents named in Russian
+     * («Две крепости»: 1 instead of 7). So a film is asked for once more, with its Russian title in both places. Null
+     * when there is nothing more to ask.
+     */
+    fun secondQuery(sourceUrl: String, q: Query): Query? =
+        if (sourceUrl.substringBefore('?').trimEnd('/').endsWith("/lite/pidtor") && !q.serial && q.title.isNotBlank() && q.title != q.originalTitle)
+            q.copy(originalTitle = q.title) else null
+
+    /** The first page of a source for a title. One of the two lists of a film's torrents is enough if the other fails. */
+    suspend fun firstPage(sourceUrl: String, q: Query, timeoutSec: Long = 15): Page {
+        fun url(q: Query) = sourceUrl + (if ('?' in sourceUrl) "&" else "?") + params(q)
+        val second = secondQuery(sourceUrl, q) ?: return page(url(q), timeoutSec)
+        return coroutineScope {
+            val more = async {
+                try {
+                    page(url(second), timeoutSec)
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    null
+                }
+            }
+            val main = try {
+                page(url(q), timeoutSec)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                return@coroutineScope more.await() ?: throw e
+            }
+            more.await()?.let { main + it } ?: main
         }
     }
 
