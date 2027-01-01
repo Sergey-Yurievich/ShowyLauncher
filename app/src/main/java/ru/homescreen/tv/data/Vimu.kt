@@ -1,6 +1,5 @@
 package ru.homescreen.tv.data
 
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 
@@ -10,13 +9,6 @@ import android.net.Uri
  */
 object Vimu {
     const val PKG = "net.gtvbox.vimuhd"
-
-    fun installed(context: Context): Boolean = try {
-        context.packageManager.getPackageInfo(PKG, 0)
-        true
-    } catch (e: Exception) {
-        false
-    }
 
     /** One file, or a playlist starting at [urls]`[0]` when there are more (the following episodes). */
     fun intent(urls: List<String>, names: List<String>, startMs: Long, headers: Map<String, String>): Intent {

@@ -34,8 +34,15 @@ class WatchSession(
     private val details: () -> Details?,
     /** Moves the launcher to another Showy server (the free one sends a PRO device to its PRO server). */
     private val onServer: (Showy.Server) -> Unit = { Showy.server = it },
+    /** Opened from the player as the next film of a series: what was playing there, for a file like it to start by itself. */
+    private var like: Like? = null,
+    /** The next film of the series was picked in the player. */
+    private val onPart: (Title, Like) -> Unit = { _, _ -> },
     private val onPlayed: () -> Unit,
 ) {
+    /** The file a film was played from, its source, and how a player is started. */
+    class Like(val source: String, val file: Showy.Item, val launch: (Intent, (Int, Intent?) -> Unit) -> Boolean)
+
     enum class Phase { LOADING, AUTH, DENIED, READY, ERROR }
     enum class Chip { SOURCE, SEASON, VOICE, TRAILER, BOOKMARK }
     /** Top to bottom, as on screen. */
@@ -187,7 +194,7 @@ class WatchSession(
         val q = Showy.externalIds(Showy.query(title, d))
         query = q
         try {
-            Showy.sources(q) { list, done ->
+            Showy.sources(q, Showy.Retry.FULL) { list, done ->
                 sources = list
                 sourcesDone = done
                 if (list.isNotEmpty()) {
@@ -195,10 +202,11 @@ class WatchSession(
                     // A token borrowed from another server worked: it is this server's own from now on.
                     if (!Showy.bound) Showy.token = Showy.token
                 }
-                // Filmix first, always; an empty one gives way to the next source (see [auto]).
+                // Filmix first, always (but the next film of a series goes on in the source of the one before); an empty
+                // one gives way to the next source (see [auto]).
                 if (source == null) {
-                    val pick = list.firstOrNull { it.key == DEFAULT_SOURCE && it.show }
-                        ?: if (done) list.firstOrNull { it.show } ?: list.firstOrNull() else null
+                    val pick = list.firstOrNull { it.key == (like?.source ?: DEFAULT_SOURCE) && it.show }
+                        ?: if (done) usual(list) ?: list.firstOrNull() else null
                     pick?.let { selectSource(it, auto = true) }
                 }
             }
@@ -234,14 +242,19 @@ class WatchSession(
         message = msg
     }
 
+    private fun usual(list: List<Showy.Source>) = list.firstOrNull { it.key == DEFAULT_SOURCE && it.show } ?: list.firstOrNull { it.show }
+
     fun selectSource(s: Showy.Source, auto: Boolean = false) {
         this.auto = auto
+        if (!auto) like = null
         source = s
         seasons = emptyList(); season = -1
         voices = emptyList(); voice = -1
         files = emptyList(); similar = emptyList()
         val q = query ?: return
-        open { Showy.firstPage(s.url, q) }
+        // One picked for the viewer and too slow to answer is not waited for twice: the next one may be quicker.
+        val retry = if (auto) Showy.Retry.ONCE else Showy.Retry.FULL
+        open(retry) { Showy.firstPage(s.url, q, retry = retry) }
     }
 
     fun selectSeason(i: Int) {
@@ -271,10 +284,14 @@ class WatchSession(
      * Loads a page and follows it down to files: the remembered (or first) season, then the remembered voice. [back]
      * is the list to return to (and the row to focus) when the page brings nothing.
      */
-    private fun open(url: String, timeoutSec: Long = 15, back: Pair<List<Showy.Item>, Int>? = null) =
-        open(back) { Showy.page(url, timeoutSec) }
+    private fun open(url: String, timeoutSec: Long = 15, back: Pair<List<Showy.Item>, Int>? = null) {
+        like = null
+        // A torrent's file list has been waited for long enough the first time.
+        val retry = if (timeoutSec > 15) Showy.Retry.ONCE else Showy.Retry.FULL
+        open(retry, back) { Showy.page(url, timeoutSec, retry = retry) }
+    }
 
-    private fun open(back: Pair<List<Showy.Item>, Int>? = null, first: suspend () -> Showy.Page) {
+    private fun open(retry: Showy.Retry, back: Pair<List<Showy.Item>, Int>? = null, first: suspend () -> Showy.Page) {
         pageJob?.cancel()
         pageJob = scope.launch {
             busy = true
@@ -289,7 +306,7 @@ class WatchSession(
                         // One search result from the title's year is the title: open it instead of asking.
                         val same = page.sameYear(title.year)
                         if (same.size == 1) {
-                            page = Showy.page(same[0].url)
+                            page = Showy.page(same[0].url, retry = retry)
                             continue
                         }
                         // A series' torrents (ShowyTor) come as a list to pick from: biggest first, as a film's. Search
@@ -302,7 +319,7 @@ class WatchSession(
                         if (page.voices.isNotEmpty()) takeVoices(page.voices)
                         val i = seasons.indexOfFirst { it.text == choice.season }.takeIf { it >= 0 } ?: 0
                         season = i
-                        page = Showy.page(seasons[i].url)
+                        page = Showy.page(seasons[i].url, retry = retry)
                         continue
                     }
                     if (page.voices.isNotEmpty()) {
@@ -311,7 +328,7 @@ class WatchSession(
                         if (!followedVoice && want >= 0 && !voices[want].active) {
                             followedVoice = true
                             voice = want
-                            page = Showy.page(voices[want].url)
+                            page = Showy.page(voices[want].url, retry = retry)
                             continue
                         }
                     }
@@ -338,14 +355,18 @@ class WatchSession(
                 return@launch
             }
             if (list.isEmpty() && auto) {
-                val i = sources.indexOf(source)
-                sources.drop(i + 1).firstOrNull { it.show }?.let { selectSource(it, auto = true); return@launch }
+                // The source of the film before has nothing: back to the usual order, and nothing starts by itself.
+                val next = if (like != null) usual(sources.filter { it != source }) else sources.drop(sources.indexOf(source) + 1).firstOrNull { it.show }
+                like = null
+                next?.let { selectSource(it, auto = true); return@launch }
             }
             if (incomplete) note = "Showy ответил не полностью, откройте источник ещё раз"
             else if (list.isEmpty()) note = if (answered) "Источник ничего не нашёл. Выберите другой." else "Источник не ответил. Выберите другой."
             idx = startIndex()
             // The focus may already be down in «В ролях» or «Похожее» (back from one of their titles): the files do not take it.
             if (zone != Zone.CAST && zone != Zone.RELATED) { if (list.isEmpty()) zone = Zone.CHIPS else if (picker == null) zone = Zone.LIST }
+            val l = like.also { like = null }
+            if (l != null && source?.key == l.source && !incomplete) alike(files, l.file)?.let { i -> idx = i; play(i, l.launch) }
         }
     }
 
@@ -368,7 +389,8 @@ class WatchSession(
     private fun startIndex(): Int {
         val l = files
         if (l.isEmpty()) return 0
-        if (!serial) return l.indexOfFirst { it.text == choice.voice }.coerceAtLeast(0)
+        // Torrents may share a name: the one the focus is on already stays.
+        if (!serial) return if (l.getOrNull(idx)?.text == choice.voice) idx else l.indexOfFirst { it.text == choice.voice }.coerceAtLeast(0)
         var last = -1
         l.forEachIndexed { i, f -> if (history.mark(title.key, f.season, f.episode) != null) last = i }
         if (last < 0) return 0
@@ -431,7 +453,7 @@ class WatchSession(
         pageJob = scope.launch {
             busy = true
             note = ""
-            val got = try { Showy.stream(f) } catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; null }
+            val got = try { Showy.stream(f, Showy.Retry.FULL) } catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; null }
             busy = false
             if (got == null) { note = "Нет ссылки на видео. Попробуйте другой источник."; return@launch }
             playOwn(i, got.withSubtitles(f), launch)
@@ -453,7 +475,7 @@ class WatchSession(
      */
     private fun beforePlaying(f: Showy.Item): org.json.JSONObject? {
         // A series keeps the voice it played in even when it was the page's default, for the new-episode check.
-        val played = if (serial) choice.copy(voice = voices.getOrNull(voice)?.text ?: choice.voice) else choice.copy(voice = f.text)
+        val played = if (serial) choice.copy(voice = voices.getOrNull(voice)?.text ?: choice.voice) else choice.copy(voice = f.text).also { choice = it }
         history.saveChoice(title.key, played.copy(source = source?.key ?: ""))
         val before = history.entry(title.key)
         val m = mark(f)
@@ -471,6 +493,7 @@ class WatchSession(
         val at = if (serial) i else 0
         var before: org.json.JSONObject? = null
         var last = first
+        var part: Title? = null
         val items = list.map { f ->
             val ep = episode(f)
             Playback.Item(
@@ -485,7 +508,7 @@ class WatchSession(
                 val f = list[k]
                 // Cancelled when another episode is picked: that must not read as «Серия не открылась».
                 val s = if (k == at && last === first) first
-                    else (try { Showy.stream(f) } catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; null })
+                    else (try { Showy.stream(f, Showy.Retry.FULL) } catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; null })
                         ?.withSubtitles(f) ?: return@open null
                 last = s
                 val start = startOf(f)
@@ -507,6 +530,7 @@ class WatchSession(
                     else -> 0f
                 }
             },
+            nextPart = { if (serial) null else Tmdb.nextPart(title.id).also { part = it } },
         )
         val ok = launch(PlayerActivity.intent()) { code, data ->
             Playback.current = null
@@ -526,7 +550,13 @@ class WatchSession(
                 val urls = arrayListOf(last.url)
                 val start = startOf(f)
                 val b = beforePlaying(f)
-                if (!launch(Vimu.intent(urls, listOf(label(f)), start, last.headers)) { c, d -> note = ""; result(listOf(f), urls, Vimu.result(c, d), b) }) note = "ViMu не установлен"
+                if (!launch(Vimu.intent(urls, listOf(label(f)), start, last.headers)) { c, d -> note = ""; result(listOf(f), urls, Vimu.result(c, d), b) }) {
+                    // No ViMu on this TV: nothing was played.
+                    history.restore(title.key, b)
+                    note = "Встроенный плеер не открывает этот файл. Выберите другой или установите ViMu."
+                    marks++
+                    onPlayed()
+                }
                 return@launch
             }
             if (code == 4) note = if (data?.getBooleanExtra("opened", false) == true) "Видео прервалось. Попробуйте ещё раз или другой источник."
@@ -534,6 +564,7 @@ class WatchSession(
             marks++
             idx = startIndex()
             onPlayed()
+            if (data?.getBooleanExtra("part", false) == true) part?.let { onPart(it, Like(source?.key ?: "", list[at], launch)) }
         }
         if (!ok) { Playback.current = null; note = "Плеер не запустился" }
     }
@@ -582,6 +613,17 @@ class WatchSession(
         /** A torrent's file name ("Slow.Horses.S01E05.HDR.Master5.mkv") reads as «5 серия» in «Продолжить». */
         fun episodeName(text: String, episode: Int): String =
             if (episode > 0 && FILE_NAME.containsMatchIn(text)) "$episode серия" else text
+
+        /**
+         * Which of the next film's [files] to start after [played]: of torrents the same resolution and the nearest size
+         * (it played well), but never one that may be another part; else the same voice, or the first, the best one.
+         */
+        internal fun alike(files: List<Showy.Item>, played: Showy.Item): Int? {
+            val size = played.sizeGb ?: return files.indexOfFirst { it.text == played.text }.takeIf { it >= 0 } ?: files.indices.firstOrNull()
+            val sure = files.indices.filter { !files[it].unsure && files[it].sizeGb != null }
+            return sure.filter { files[it].resolution == played.resolution }.ifEmpty { sure }
+                .minByOrNull { kotlin.math.abs((files[it].sizeGb ?: 0.0) - size) }
+        }
 
         private val FILE_NAME = Regex("\\.(mkv|mp4|avi|m2ts|ts|mov|webm|m4v)$|\\bS\\d{1,2}E\\d{1,3}\\b", RegexOption.IGNORE_CASE)
     }

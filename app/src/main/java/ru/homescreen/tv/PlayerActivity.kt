@@ -110,6 +110,7 @@ class PlayerActivity : ComponentActivity(), PlayerControls.Host {
         controls = PlayerControls(this, playback)
         // Files left by a player the system killed.
         lifecycleScope.launch(Dispatchers.IO) { Prefetch.sweep(File(cacheDir, "video")) }
+        lifecycleScope.launch { controls.part = playback.nextPart() }
 
         val renderers = object : DefaultRenderersFactory(this) {
             override fun buildTextRenderers(
@@ -140,6 +141,7 @@ class PlayerActivity : ComponentActivity(), PlayerControls.Host {
                 controls.loading = state == Player.STATE_BUFFERING || state == Player.STATE_IDLE
                 if (state == Player.STATE_READY) {
                     opened = true
+                    ended = false
                     retries = 0
                     askSegments()
                 }
@@ -340,7 +342,12 @@ class PlayerActivity : ComponentActivity(), PlayerControls.Host {
         if (ended) return
         ended = true
         report(true)
-        if (controls.hasNext) load(controls.index + 1) else done(1)
+        if (controls.hasNext) load(controls.index + 1)
+        else if (controls.offerAtEnd()) lifecycleScope.launch {
+            // The next film is offered a while longer, then the launcher comes back: the TV must be free to fall asleep.
+            delay(OFFER_MS)
+            if (player.playbackState == Player.STATE_ENDED) done(1)
+        } else done(1)
     }
 
     /** Where the current episode stands goes to the launcher's history. */
@@ -415,6 +422,8 @@ class PlayerActivity : ComponentActivity(), PlayerControls.Host {
         load(i)
     }
 
+    override fun playPart() = done(0, part = true)
+
     override fun exit() = done(0)
 
     // ---------- Activity ----------
@@ -444,15 +453,16 @@ class PlayerActivity : ComponentActivity(), PlayerControls.Host {
         prefetch?.close()
     }
 
-    private fun answer(code: Int) {
-        setResult(code, Intent().putExtra("opened", opened).putExtra("collected", collected).putExtra("item", controls.index)
+    private fun answer(code: Int, part: Boolean = false) {
+        setResult(code, Intent().putExtra("opened", opened).putExtra("collected", collected).putExtra("item", controls.index).putExtra("part", part)
             .putExtra("position", player.currentPosition.toInt()).putExtra("duration", duration.toInt()))
     }
 
-    private fun done(code: Int) {
+    /** [part]: the launcher goes on to the next film of the series. */
+    private fun done(code: Int, part: Boolean = false) {
         if (isFinishing) return
         if (code != 4) report(code == 1)
-        answer(code)
+        answer(code, part)
         finish()
     }
 
@@ -579,6 +589,8 @@ class PlayerActivity : ComponentActivity(), PlayerControls.Host {
         private val NETWORK_ERRORS = 2000..2999
         private const val MAX_RETRIES = 2
         private const val RETRY_DELAY_MS = 2_000L
+        /** How long the next film of a series stays on offer after the end. */
+        private const val OFFER_MS = 60_000L
         private val HANDLED = setOf(
             KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,

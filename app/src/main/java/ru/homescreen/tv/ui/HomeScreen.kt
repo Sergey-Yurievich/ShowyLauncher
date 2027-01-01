@@ -57,7 +57,6 @@ import ru.homescreen.tv.data.Title
 import ru.homescreen.tv.data.TitleTile
 import ru.homescreen.tv.data.Tmdb
 import ru.homescreen.tv.data.TvInput
-import ru.homescreen.tv.data.Vimu
 
 private const val YOUTUBE = "com.google.android.youtube.tv"
 
@@ -576,7 +575,7 @@ private class Actions(
                     else w.idx = (w.idx + 1).coerceAtMost((w.list.size - 1).coerceAtLeast(0))
                 }
                 ok -> when {
-                    w.files.isNotEmpty() -> if (!Vimu.installed(ctx)) nav.toast = "ViMu не установлен" else w.play(w.idx) { i, done ->
+                    w.files.isNotEmpty() -> w.play(w.idx) { i, done ->
                         (ctx as? ru.homescreen.tv.MainActivity)?.forResult(i, done) ?: false
                     }
                     else -> w.similar.getOrNull(w.idx)?.let { w.selectSimilar(it) }

@@ -1,6 +1,5 @@
 package ru.homescreen.tv.data
 
-import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -67,26 +66,6 @@ class ShowyTorTest {
         assertFalse((a + a).incomplete)
         assertTrue((a + a.copy(incomplete = true)).incomplete)
         assertTrue((a.copy(incomplete = true) + a).incomplete)
-    }
-
-    @Test
-    fun busyServerIsAskedOnceMore() = runBlocking {
-        var asked = 0
-        assertEquals("ok", Showy.againIfBusy(1) { if (++asked == 1) throw Showy.HttpError(503) else "ok" })
-        assertEquals(2, asked)
-        asked = 0
-        assertEquals(503, codeOf { Showy.againIfBusy(1) { asked++; throw Showy.HttpError(503) } })
-        assertEquals(2, asked)
-        asked = 0
-        assertEquals(404, codeOf { Showy.againIfBusy(1) { asked++; throw Showy.HttpError(404) } })
-        assertEquals(1, asked)
-    }
-
-    private suspend fun codeOf(ask: suspend () -> Unit): Int? = try {
-        ask()
-        null
-    } catch (e: Showy.HttpError) {
-        e.code
     }
 
     @Test

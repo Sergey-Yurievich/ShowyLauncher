@@ -366,10 +366,10 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun openWatch(t: Title, resume: Pair<WatchSession.Zone, Int>? = null) {
+    fun openWatch(t: Title, resume: Pair<WatchSession.Zone, Int>? = null, like: WatchSession.Like? = null) {
         watch?.close()
         requestDetails(t)
-        watch = WatchSession(t, viewModelScope, history, ::freshDetails, { details[t.key] }, onServer = ::selectServer) { refreshContinue() }
+        watch = WatchSession(t, viewModelScope, history, ::freshDetails, { details[t.key] }, onServer = ::selectServer, like, ::openPart) { refreshContinue() }
             .also { it.resume = resume; it.start() }
     }
 
@@ -386,6 +386,13 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         val w = watch ?: return
         watchBack += Back(w.title, WatchSession.Zone.RELATED, w.relIdx, null)
         openWatch(t)
+    }
+
+    /** The next film of a series, picked in the player at the end of this one: it starts from its own screen. */
+    private fun openPart(t: Title, like: WatchSession.Like) {
+        val w = watch ?: return
+        watchBack += Back(w.title, WatchSession.Zone.LIST, w.idx, null)
+        openWatch(t, like = like)
     }
 
     /** An actor's films, over the film's screen (OK on «В ролях»); the last ones stay here after Back, as they fade out. */

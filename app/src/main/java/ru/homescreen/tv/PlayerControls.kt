@@ -9,14 +9,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import ru.homescreen.tv.data.PlayerPrefs
 import ru.homescreen.tv.data.Segments
+import ru.homescreen.tv.data.Title
 
 /**
  * The built-in player's screen and remote: what is drawn over the video, where the focus is, the intro and next-episode
  * prompts. [PlayerActivity] owns the ExoPlayer, feeds [tick] four times a second and hands the keys here; the
  * composables in ui/PlayerScreen.kt only read.
  *
- * Without anything on screen OK pauses and opens the panel, ← → seek by 30 s, ↑ ↓ open the panel without pausing and
- * Back leaves. While a skip or next-episode button shows, OK presses it.
+ * Without anything on screen OK pauses and opens the panel, ← → seek by 10 s (held down, faster and faster), ↑ ↓ open
+ * the panel without pausing and Back leaves. While a skip or next-episode button shows, OK presses it.
  */
 class PlayerControls(private val host: Host, val playback: Playback) {
     interface Host {
@@ -39,6 +40,8 @@ class PlayerControls(private val host: Host, val playback: Playback) {
         /** [line] 0 is the upper (English) one; [key] a [Track.key], or [OFF]. */
         fun chooseText(line: Int, key: String)
         fun playEpisode(i: Int)
+        /** Leaves for the next film of the series, [part]. */
+        fun playPart()
         fun exit()
     }
 
@@ -88,6 +91,8 @@ class PlayerControls(private val host: Host, val playback: Playback) {
         private set
     private var seekApplyAt = 0L
     private var lastStep = 0L
+    /** Steps made since the key went down. */
+    private var held = 0
 
     /** The two subtitle lines as they show now. */
     var upper by mutableStateOf("")
@@ -125,7 +130,13 @@ class PlayerControls(private val host: Host, val playback: Playback) {
     private val autoDone = HashSet<Kind>()
     private val declined = HashSet<Kind>()
 
-    /** The next-episode card: shown, its countdown 0..1 and the focused button (0 «Смотреть», 1 «Досмотреть титры»). */
+    /** A film: the next one of its series, when there is one. */
+    var part by mutableStateOf<Title?>(null)
+
+    /**
+     * The card of the next episode, or of the next film of a series: shown, its countdown 0..1 (a film has none, it only
+     * offers) and the focused button (0 «Смотреть», 1 «Досмотреть титры»).
+     */
     var nextShown by mutableStateOf(false)
         private set
     var nextFill by mutableFloatStateOf(0f)
@@ -136,6 +147,8 @@ class PlayerControls(private val host: Host, val playback: Playback) {
         private set
     private var nextLeftMs = 0L
     private var nextDismissed = false
+    /** The film is over and the card is all there is left: turning it down leaves the player. */
+    private var over = false
 
     var toast by mutableStateOf<String?>(null)
         private set
@@ -155,7 +168,7 @@ class PlayerControls(private val host: Host, val playback: Playback) {
             if (audio.size > 1) add(Button.AUDIO)
             add(Button.SUBS)
             if (playback.serial && playback.items.size > 1) add(Button.EPISODES)
-            if (hasNext) add(Button.NEXT)
+            if (hasNext || part != null) add(Button.NEXT)
         }
 
     /** The episodes of the season [epSeason] points at, with their indices in [Playback.items]. */
@@ -164,8 +177,8 @@ class PlayerControls(private val host: Host, val playback: Playback) {
         return playback.items.withIndex().filter { it.value.season == s }.map { it.index to it.value }
     }
 
-    /** Where the episode counts as watched: the end credits, or a minute before the end. */
-    val watchedAt: Long get() = segments?.credits?.takeIf { it < duration } ?: (duration - 60_000)
+    /** Where the episode counts as watched: the end credits, or a minute before the end (a film, once its next part is offered). */
+    val watchedAt: Long get() = segments?.credits?.takeIf { it < duration } ?: (duration - if (part != null) FILM_CREDITS else 60_000)
 
     /** A new episode (or the first one) is loading: what belonged to the old one goes. */
     fun startItem(i: Int) {
@@ -173,10 +186,19 @@ class PlayerControls(private val host: Host, val playback: Playback) {
         segments = null
         skip = null
         autoDone.clear(); declined.clear()
-        nextShown = false; nextDismissed = false
+        nextShown = false; nextDismissed = false; over = false
         seekTarget = null
         upper = ""; lower = ""
         if (mode != Mode.NONE) mode = Mode.NONE
+    }
+
+    /** The film has ended: true when its next part is on offer and the card should stay for a while. */
+    fun offerAtEnd(): Boolean {
+        if (part == null || nextDismissed) return false
+        over = true
+        seekTarget = null
+        mode = Mode.NONE
+        return true
     }
 
     fun say(text: String, now: Long) {
@@ -234,8 +256,9 @@ class PlayerControls(private val host: Host, val playback: Playback) {
     }
 
     private fun updateNext(dt: Long) {
-        if (!hasNext || duration < 300_000) { nextShown = false; return }
-        val at = segments?.credits?.takeIf { it < duration } ?: (duration - 30_000)
+        val film = part != null
+        if (!(hasNext || film) || duration < 300_000) { nextShown = false; return }
+        val at = segments?.credits?.takeIf { it < duration } ?: (duration - if (film) FILM_CREDITS else 30_000)
         val pos = seekTarget ?: position
         // Back before the credits, and the card may come again.
         if (pos < at - 5_000) nextDismissed = false
@@ -244,16 +267,18 @@ class PlayerControls(private val host: Host, val playback: Playback) {
             nextShown = true
             nextFocus = 0
             nextLeftMs = COUNTDOWN
-        } else if (playing && mode == Mode.NONE) {
+        } else if (playing && mode == Mode.NONE && !film) {
             nextLeftMs -= dt
         }
         nextFill = 1f - nextLeftMs.coerceAtLeast(0) / COUNTDOWN.toFloat()
         nextLeft = ((nextLeftMs + 999) / 1000).toInt().coerceAtLeast(0)
         if (nextLeftMs <= 0) {
             nextShown = false
-            host.playEpisode(index + 1)
+            playNext()
         }
     }
+
+    private fun playNext() = if (part != null) host.playPart() else host.playEpisode(index + 1)
 
     // ---------- Keys ----------
 
@@ -282,7 +307,7 @@ class PlayerControls(private val host: Host, val playback: Playback) {
                 nextShown && (ok || left || right || back) -> when {
                     back -> dismissNext()
                     left || right -> nextFocus = 1 - nextFocus
-                    nextFocus == 0 -> { nextShown = false; host.playEpisode(index + 1) }
+                    nextFocus == 0 -> { nextShown = false; playNext() }
                     else -> dismissNext()
                 }
                 skip != null && ok -> pressSkip()
@@ -354,7 +379,7 @@ class PlayerControls(private val host: Host, val playback: Playback) {
                 epOnTabs = false
                 mode = Mode.EPISODES
             }
-            Button.NEXT -> host.playEpisode(index + 1)
+            Button.NEXT -> playNext()
         }
     }
 
@@ -408,20 +433,23 @@ class PlayerControls(private val host: Host, val playback: Playback) {
     }
 
     private fun dismissNext() {
+        if (over) { host.exit(); return }
         nextShown = false
         nextDismissed = true
     }
 
     /**
-     * ← → move the target by 30 s; held down, a step every quarter second, a minute each after three seconds.
-     * Nothing outside the panel but the bar shows meanwhile.
+     * ← → move the target by 10 s; held down, a step every quarter second, and every [STEPS_EACH] of them longer, up to
+     * 15 minutes. The longest come slower, to let go in time. Nothing outside the panel but the bar shows meanwhile.
      */
     private fun step(dir: Int, repeat: Int, now: Long) {
-        if (repeat > 0 && now - lastStep < 240) return
+        if (repeat == 0) held = 0
+        val size = STEPS[(held / STEPS_EACH).coerceAtMost(STEPS.lastIndex)]
+        if (repeat > 0 && now - lastStep < (if (size >= 300_000) 400 else 240)) return
         lastStep = now
         val d = duration.takeIf { it > 0 } ?: return
         if (seekTarget == null) seekFrom = position
-        val size = if (repeat > 12) 60_000L else STEP
+        held++
         seekTarget = ((seekTarget ?: position) + dir * size).coerceIn(0, (d - 3_000).coerceAtLeast(0))
         seekApplyAt = now + 800
         hideAt = now + HIDE
@@ -431,6 +459,7 @@ class PlayerControls(private val host: Host, val playback: Playback) {
     private fun applySeek(now: Long) {
         val t = seekTarget ?: return
         seekTarget = null
+        over = false
         host.seekTo(t)
         position = t
         hideAt = now + 1500
@@ -438,7 +467,11 @@ class PlayerControls(private val host: Host, val playback: Playback) {
 
     companion object {
         const val OFF = "off"
-        private const val STEP = 30_000L
+        /** What ← → move by, the longer the key is held: 10 and 30 s, then 1, 2, 5, 10 and 15 minutes. */
+        private val STEPS = longArrayOf(10_000, 30_000, 60_000, 120_000, 300_000, 600_000, 900_000)
+        private const val STEPS_EACH = 4
+        /** How long before its end a film is taken to be at the credits when TheIntroDB does not know where they start. */
+        private const val FILM_CREDITS = 120_000L
         private const val HIDE = 5_000L
         private const val COUNTDOWN = 10_000L
     }

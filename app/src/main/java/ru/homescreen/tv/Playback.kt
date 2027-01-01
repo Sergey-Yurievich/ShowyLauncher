@@ -1,6 +1,7 @@
 package ru.homescreen.tv
 
 import ru.homescreen.tv.data.Subs
+import ru.homescreen.tv.data.Title
 
 /**
  * What the built-in player plays. It is handed over in the process rather than in the Intent: an episode's link is
@@ -21,6 +22,8 @@ class Playback(
     val report: (Int, Long, Long, Boolean) -> Unit,
     /** How much of item i is watched, 0..1, for the episode cards. */
     val progress: (Int) -> Float,
+    /** The next film of this one's series, offered at the end credits; null when there is none. */
+    val nextPart: suspend () -> Title? = { null },
 ) {
     /** An episode (or the film); [still] is a full image URL. */
     data class Item(val season: Int, val episode: Int, val name: String?, val still: String?, val runtimeMin: Int)

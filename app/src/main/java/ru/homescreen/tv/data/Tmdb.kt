@@ -207,6 +207,20 @@ object Tmdb {
         return found && year.isNotEmpty()
     }
 
+    /** The film that came out next in the series of film [id]; null when it is the last one out, in no series, or TMDB did not answer. */
+    suspend fun nextPart(id: Int): Title? {
+        val series = get("movie/$id")?.optJSONObject("belongs_to_collection")?.optInt("id")?.takeIf { it > 0 } ?: return null
+        return nextPart(get("collection/$series") ?: return null, id, java.time.LocalDate.now().toString())
+    }
+
+    internal fun nextPart(series: JSONObject, id: Int, today: String): Title? {
+        val out = ArrayList<JSONObject>()
+        series.optJSONArray("parts").forEachObj { p -> if (p.optString("release_date").let { it.length == 10 && it <= today }) out.add(p) }
+        out.sortBy { it.optString("release_date") }
+        val i = out.indexOfFirst { it.optInt("id") == id }
+        return if (i < 0) null else out.getOrNull(i + 1)?.let { parse(it, Media.MOVIE) }
+    }
+
     suspend fun details(media: Media, id: Int): Details? {
         val tv = media == Media.TV
         val j = get(

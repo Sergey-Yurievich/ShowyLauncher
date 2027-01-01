@@ -84,8 +84,14 @@ object Showy {
 
     /** The server refused: no token, inactive device or no PRO. [msg] is its own wording. */
     class Denied(val msg: String) : Exception(msg)
-    /** The server answered with an HTTP error instead of a page. */
-    class HttpError(val code: Int) : IOException("HTTP $code")
+    /** The server answered with an HTTP error instead of a page; [cached]: one it remembers and will repeat. */
+    class HttpError(val code: Int, val body: String = "", val cached: Boolean = false) : IOException("HTTP $code")
+
+    /**
+     * How a failed request is repeated: not at all (checks in the background), once and never after a timeout (where
+     * something else can be tried instead of waiting), or in full (what the viewer asked for and waits for).
+     */
+    enum class Retry { NO, ONCE, FULL }
 
     // ---------- Device code ----------
 
@@ -166,8 +172,8 @@ object Showy {
      * The list of sources. The server may answer "life": sources then arrive over ~15 s, and [update] gets each
      * growing list with `ready` true on the last one. Throws [Denied] or [IOException].
      */
-    suspend fun sources(q: Query, update: (List<Source>, Boolean) -> Unit) {
-        val text = get(account("$host/lite/events?life=true&" + params(q))) ?: throw IOException("events")
+    suspend fun sources(q: Query, retry: Retry = Retry.NO, update: (List<Source>, Boolean) -> Unit) {
+        val text = get(account("$host/lite/events?life=true&" + params(q)), retry = retry) ?: throw IOException("events")
         val t = text.trim()
         if (t.startsWith("[")) { update(parseSources(JSONArray(t)), true); return }
         val j = JSONObject(t)
@@ -363,22 +369,46 @@ object Showy {
         return q.copy(title = name(q.title) ?: return null, originalTitle = name(q.originalTitle) ?: return null, imdbId = "", kinopoiskId = "")
     }
 
-    /** Showy answers 503 when it is busy: [ask] is tried once more after a pause. */
-    internal suspend fun <T> againIfBusy(pauseMs: Long = 2000, ask: suspend () -> T): T = try {
-        ask()
-    } catch (e: HttpError) {
-        if (e.code != 503) throw e
-        delay(pauseMs)
-        ask()
+    private val PAUSES = longArrayOf(500, 1100, 2000, 3200)
+    private const val BUSY_PAUSE = 2000L
+
+    /**
+     * How long to wait before asking again after [e], the request having been repeated [n] times already; null to give
+     * up. After the rules of Showy's own Lampa plugin: a refusal (4xx) and an error the server remembers are final, a
+     * busy server (503) and a timeout get one more try, a dropped connection and the other server errors up to four.
+     */
+    internal fun pauseBefore(retry: Retry, n: Int, e: IOException): Long? {
+        val code = (e as? HttpError)?.code ?: 0
+        val timeout = e is java.io.InterruptedIOException || code == 408 || code == 504
+        val times = when {
+            retry == Retry.NO || (e as? HttpError)?.cached == true -> 0
+            timeout -> if (retry == Retry.FULL) 1 else 0
+            code in 1 until 500 -> 0
+            code == 503 || retry == Retry.ONCE -> 1
+            else -> PAUSES.size
+        }
+        return if (n >= times) null else if (code == 503) BUSY_PAUSE else PAUSES[n]
+    }
+
+    /** [ask], repeated while it fails and [pauseBefore] allows; a screen that is left cancels it with the pause. */
+    internal suspend fun <T> again(retry: Retry, pause: suspend (Long) -> Unit = { delay(it) }, ask: suspend () -> T): T {
+        var n = 0
+        while (true) {
+            try {
+                return ask()
+            } catch (e: IOException) {
+                pause(pauseBefore(retry, n++, e) ?: throw e)
+            }
+        }
     }
 
     /**
      * The first page of a source for a title. Any one of the lists of a film's torrents is enough if the others fail;
      * without the list by the series' name, which has the most, the page is [Page.incomplete].
      */
-    suspend fun firstPage(sourceUrl: String, q: Query, timeoutSec: Long = 15): Page {
+    suspend fun firstPage(sourceUrl: String, q: Query, timeoutSec: Long = 15, retry: Retry = Retry.FULL): Page {
         suspend fun ask(q: Query, strict: Boolean = false) =
-            page(sourceUrl + (if ('?' in sourceUrl) "&" else "?") + params(q), timeoutSec, strict)
+            page(sourceUrl + (if ('?' in sourceUrl) "&" else "?") + params(q), timeoutSec, strict, retry)
         val second = secondQuery(sourceUrl, q) ?: return ask(q)
         val series = wideQuery(sourceUrl, q)
         suspend fun orNull(ask: suspend () -> Page): Page? = try {
@@ -389,7 +419,7 @@ object Showy {
         }
         return coroutineScope {
             val more = async { orNull { ask(second) } }
-            val wide = async { series?.let { orNull { againIfBusy { ask(it, strict = true) } } } }
+            val wide = async { series?.let { orNull { ask(it, strict = true) } } }
             val twin = async { series != null && Tmdb.sameYearPart(q.id, q.year) == true }
             var error: Exception? = null
             val main = try {
@@ -411,23 +441,23 @@ object Showy {
     }
 
     /** A page of a source. Answers that ask for the remote client hub go through [Rch] and are asked again once.
-     * An HTTP error reads as an empty page, or throws [HttpError] when [strict]. */
-    suspend fun page(url: String, timeoutSec: Long = 15, strict: Boolean = false): Page {
-        val text = getHandlingRch(url, timeoutSec, strict) ?: throw IOException("page")
+     * An HTTP error left after the repeats reads as an empty page, or throws [HttpError] when [strict]. */
+    suspend fun page(url: String, timeoutSec: Long = 15, strict: Boolean = false, retry: Retry = Retry.NO): Page {
+        val text = getHandlingRch(url, timeoutSec, strict, retry) ?: throw IOException("page")
         val t = text.trim()
         if (t.startsWith("{")) runCatching { JSONObject(t) }.getOrNull()?.let { deny(it) }
         return Page(Html.elements(t, "videos__item").map(::item), Html.elements(t, "videos__button").map(::item))
     }
 
-    private suspend fun getHandlingRch(url: String, timeoutSec: Long = 15, strict: Boolean = false): String? {
+    private suspend fun getHandlingRch(url: String, timeoutSec: Long = 15, strict: Boolean = false, retry: Retry = Retry.NO): String? {
         val u = account(abs(url))
         // The path only: the query carries the account token.
         val path = Uri.parse(u).path
-        val text = get(u, timeoutSec, strict) ?: return null
+        val text = get(u, timeoutSec, strict, retry) ?: return null
         val j = text.trim().takeIf { it.startsWith("{") }?.let { runCatching { JSONObject(it) }.getOrNull() }
         if (j != null && j.optBoolean("rch")) {
             if (!Rch.ensure(j)) { android.util.Log.w("homescreen", "showy page $path: rch not ready"); return null }
-            return get(u, timeoutSec, strict).also { android.util.Log.i("homescreen", "showy page $path via rch: ${it?.length}") }
+            return get(u, timeoutSec, strict, retry).also { android.util.Log.i("homescreen", "showy page $path via rch: ${it?.length}") }
         }
         return text
     }
@@ -458,9 +488,9 @@ object Showy {
      * The playable URL of a file, in its best quality, with its subtitle tracks. `call` files ask the server first;
      * a few sources hand the subtitles out by a link of their own (`subtitles_call`).
      */
-    suspend fun stream(item: Item): Stream? {
+    suspend fun stream(item: Item, retry: Retry = Retry.NO): Stream? {
         val j = if (item.method == "play") item.json else {
-            val t = getHandlingRch(item.url) ?: return null
+            val t = getHandlingRch(item.url, retry = retry) ?: return null
             runCatching { JSONObject(t.trim()) }.getOrNull()?.also { deny(it) } ?: return null
         }
         val s = fromJson(j) ?: return null
@@ -531,15 +561,27 @@ object Showy {
     /** Net's client with a longer read timeout, one per timeout: they share its pool and cache. */
     private val clients = java.util.concurrent.ConcurrentHashMap<Long, okhttp3.OkHttpClient>()
 
-    internal suspend fun get(url: String, timeoutSec: Long = 15, strict: Boolean = false): String? = try {
+    /** An error code does not make these an error: a refusal to this device, a request for the remote client hub. */
+    private fun isAnswer(text: String?) = text != null && text.trimStart().startsWith("{") && ("\"accsdb\"" in text || "\"rch\"" in text)
+
+    internal suspend fun get(url: String, timeoutSec: Long = 15, strict: Boolean = false, retry: Retry = Retry.NO): String? = try {
         val c = clients.getOrPut(timeoutSec) { Net.client.newBuilder().readTimeout(timeoutSec, java.util.concurrent.TimeUnit.SECONDS).build() }
-        c.newCall(Request.Builder().url(url).header("User-Agent", UA).cacheControl(CacheControl.FORCE_NETWORK).build())
-            .await { r -> if (strict && !r.isSuccessful) throw HttpError(r.code) else r.body?.string() }
+        val request = Request.Builder().url(url).header("User-Agent", UA).cacheControl(CacheControl.FORCE_NETWORK).build()
+        again(retry) {
+            c.newCall(request).await { r ->
+                val text = r.body?.string()
+                if (!r.isSuccessful && !isAnswer(text)) {
+                    android.util.Log.w("homescreen", "showy get: HTTP ${r.code}")
+                    throw HttpError(r.code, text.orEmpty(), r.header("X-RCache").equals("true", ignoreCase = true))
+                }
+                text
+            }
+        }
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (e: HttpError) {
-        android.util.Log.w("homescreen", "showy get: HTTP ${e.code}")
-        throw e
+        if (strict) throw e
+        e.body
     } catch (e: Exception) {
         android.util.Log.w("homescreen", "showy get: $e")
         null

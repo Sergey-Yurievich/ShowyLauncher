@@ -59,6 +59,7 @@ import ru.homescreen.tv.PlayerControls
 import ru.homescreen.tv.PlayerControls.Mode
 import ru.homescreen.tv.Playback
 import ru.homescreen.tv.data.PlayerPrefs
+import ru.homescreen.tv.data.Tmdb
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -157,7 +158,7 @@ private fun Panel(c: PlayerControls) {
                         PlayerControls.Button.AUDIO -> Pill(Icons.Audio, audioLabel(c), f)
                         PlayerControls.Button.SUBS -> Pill(Icons.Subtitles, subsLabel(c), f)
                         PlayerControls.Button.EPISODES -> Pill(Icons.Episodes, "Серии", f)
-                        PlayerControls.Button.NEXT -> Pill(Icons.Next, "Серия ${c.playback.items[c.index + 1].episode}", f)
+                        PlayerControls.Button.NEXT -> Pill(Icons.Next, if (c.part != null) "Следующая часть" else "Серия ${c.playback.items[c.index + 1].episode}", f)
                     }
                 }
                 Spacer(Modifier.weight(1f))
@@ -557,7 +558,10 @@ private fun FillButton(icon: ImageVector?, label: String, fill: Float, focused: 
 
 @Composable
 private fun NextCard(c: PlayerControls) {
-    val next = c.playback.items.getOrNull(c.index + 1) ?: return
+    val part = c.part
+    val next = c.playback.items.getOrNull(c.index + 1)
+    if (part == null && next == null) return
+    val still = if (part != null) Tmdb.img(part.backdrop, "w300") else next?.still
     Box(Modifier.fillMaxSize()) {
         CornerShade(Color(0xCC050608), 1100f)
         Column(
@@ -567,18 +571,19 @@ private fun NextCard(c: PlayerControls) {
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(28.u)) {
                 Box(Modifier.size(272.u, 153.u).clip(Shapes.card).background(Colors.Placeholder)) {
-                    if (next.still != null) AsyncImage(next.still, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                    else BasicText("${next.episode}", Modifier.align(Alignment.Center), style = text(Type.NUMERAL, 300, Colors.Faint))
+                    if (still != null) AsyncImage(still, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                    else if (next != null) BasicText("${next.episode}", Modifier.align(Alignment.Center), style = text(Type.NUMERAL, 300, Colors.Faint))
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(6.u)) {
-                    BasicText("Следующая серия", style = text(Type.SMALL, 500, Colors.Muted))
-                    BasicText("Серия ${next.episode}", style = text(Type.TITLE, 600))
-                    val meta = listOfNotNull(next.name, next.runtimeMin.takeIf { it > 0 }?.let { "$it мин" }).joinToString(", ")
+                    BasicText(if (part != null) "Следующая часть" else "Следующая серия", style = text(Type.SMALL, 500, Colors.Muted))
+                    BasicText(part?.name ?: "Серия ${next?.episode}", style = text(Type.TITLE, 600), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    val meta = part?.year ?: listOfNotNull(next?.name, next?.runtimeMin?.takeIf { it > 0 }?.let { "$it мин" }).joinToString(", ")
                     if (meta.isNotEmpty()) BasicText(meta, style = text(Type.SMALL, 400, Colors.Muted), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(16.u)) {
-                FillButton(Icons.Play, "Смотреть через ${c.nextLeft}", c.nextFill, focused = c.nextFocus == 0)
+                if (part != null) FillButton(Icons.Play, "Смотреть", 1f, focused = c.nextFocus == 0)
+                else FillButton(Icons.Play, "Смотреть через ${c.nextLeft}", c.nextFill, focused = c.nextFocus == 0)
                 Pill(null, "Досмотреть титры", c.nextFocus == 1)
             }
         }
