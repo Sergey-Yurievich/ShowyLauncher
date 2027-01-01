@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.net.Uri
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.delay
 import okhttp3.CacheControl
 import okhttp3.MediaType.Companion.toMediaType
@@ -83,6 +84,8 @@ object Showy {
 
     /** The server refused: no token, inactive device or no PRO. [msg] is its own wording. */
     class Denied(val msg: String) : Exception(msg)
+    /** The server answered with an HTTP error instead of a page. */
+    class HttpError(val code: Int) : IOException("HTTP $code")
 
     // ---------- Device code ----------
 
@@ -289,6 +292,8 @@ object Showy {
         val active: Boolean,
         val similar: Boolean,
         val json: JSONObject,
+        /** Found by the name of a series only, and another film of it came out the same year: may be that one. */
+        val unsure: Boolean = false,
     ) {
         val details: String get() = json.optString("details")
 
@@ -315,7 +320,8 @@ object Showy {
         val year: String get() = json.optString("year").ifEmpty { json.optString("start_date").take(4) }
     }
 
-    data class Page(val items: List<Item>, val voices: List<Item>) {
+    /** [incomplete]: one of the lists it is joined from did not come, there may be more. */
+    data class Page(val items: List<Item>, val voices: List<Item>, val incomplete: Boolean = false) {
         val files get() = items.filter { it.method == "play" || it.method == "call" }
         val similar get() = items.filter { it.similar }
         /** Seasons: `link` items that are not search results. */
@@ -327,9 +333,13 @@ object Showy {
             return similar.filter { s -> s.year.toIntOrNull()?.let { kotlin.math.abs(it - y) <= 1 } == true }
         }
 
+        /** The files alone, as the name of a series finds them: each marked when it may be [unsure]. */
+        fun found(unsure: Boolean) = Page(files.map { it.copy(unsure = unsure) }, emptyList())
+
         /** This page and what only [other] has: the same torrent has the same link path, its trackers may differ. */
         operator fun plus(other: Page) =
-            Page((items + other.items).distinctBy<Item, Any> { it.url.substringBefore('?').ifEmpty { it } }, voices.ifEmpty { other.voices })
+            Page((items + other.items).distinctBy<Item, Any> { it.url.substringBefore('?').ifEmpty { it } }, voices.ifEmpty { other.voices },
+                incomplete || other.incomplete)
     }
 
     /**
@@ -341,46 +351,83 @@ object Showy {
         if (sourceUrl.substringBefore('?').trimEnd('/').endsWith("/lite/pidtor") && !q.serial && q.title.isNotBlank() && q.title != q.originalTitle)
             q.copy(originalTitle = q.title) else null
 
-    /** The first page of a source for a title. One of the two lists of a film's torrents is enough if the other fails. */
+    /**
+     * Even by its Russian title a part of a series of films may be missed («Возвращение короля»: 1 torrent), while the
+     * name before the colon finds it («Властелин колец», 2003: 13). The server tells the parts apart by year: two of one
+     * year ([Tmdb.sameYearPart]) it cannot, and then what only this query finds is marked [Item.unsure]. Without the
+     * ids, as it was tried. Null when the titles have no such name.
+     */
+    fun wideQuery(sourceUrl: String, q: Query): Query? {
+        if (secondQuery(sourceUrl, q) == null || q.year.isBlank()) return null
+        fun name(t: String) = t.substringBefore(": ", "").trim().ifEmpty { null }
+        return q.copy(title = name(q.title) ?: return null, originalTitle = name(q.originalTitle) ?: return null, imdbId = "", kinopoiskId = "")
+    }
+
+    /** Showy answers 503 when it is busy: [ask] is tried once more after a pause. */
+    internal suspend fun <T> againIfBusy(pauseMs: Long = 2000, ask: suspend () -> T): T = try {
+        ask()
+    } catch (e: HttpError) {
+        if (e.code != 503) throw e
+        delay(pauseMs)
+        ask()
+    }
+
+    /**
+     * The first page of a source for a title. Any one of the lists of a film's torrents is enough if the others fail;
+     * without the list by the series' name, which has the most, the page is [Page.incomplete].
+     */
     suspend fun firstPage(sourceUrl: String, q: Query, timeoutSec: Long = 15): Page {
-        fun url(q: Query) = sourceUrl + (if ('?' in sourceUrl) "&" else "?") + params(q)
-        val second = secondQuery(sourceUrl, q) ?: return page(url(q), timeoutSec)
+        suspend fun ask(q: Query, strict: Boolean = false) =
+            page(sourceUrl + (if ('?' in sourceUrl) "&" else "?") + params(q), timeoutSec, strict)
+        val second = secondQuery(sourceUrl, q) ?: return ask(q)
+        val series = wideQuery(sourceUrl, q)
+        suspend fun orNull(ask: suspend () -> Page): Page? = try {
+            ask()
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            null
+        }
         return coroutineScope {
-            val more = async {
-                try {
-                    page(url(second), timeoutSec)
-                } catch (e: Exception) {
-                    if (e is kotlinx.coroutines.CancellationException) throw e
-                    null
-                }
-            }
+            val more = async { orNull { ask(second) } }
+            val wide = async { series?.let { orNull { againIfBusy { ask(it, strict = true) } } } }
+            val twin = async { series != null && Tmdb.sameYearPart(q.id, q.year) == true }
+            var error: Exception? = null
             val main = try {
-                page(url(q), timeoutSec)
+                ask(q)
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
-                return@coroutineScope more.await() ?: throw e
+                error = e
+                null
             }
-            more.await()?.let { main + it } ?: main
+            // TMDB was asked along with Showy; slower than that, it does not hold the list for long.
+            val found = wide.await()?.let { it.found(unsure = withTimeoutOrNull(3000) { twin.await() } ?: false) }
+            twin.cancel()
+            val all = listOfNotNull(main, more.await(), found).reduceOrNull { a, b -> a + b } ?: throw error!!
+            if (series != null && found == null) {
+                android.util.Log.w("homescreen", "showy tor: no list by the series' name")
+                all.copy(incomplete = true)
+            } else all
         }
     }
 
-    /** A page of a source. Answers that ask for the remote client hub go through [Rch] and are asked again once. */
-    suspend fun page(url: String, timeoutSec: Long = 15): Page {
-        val text = getHandlingRch(url, timeoutSec) ?: throw IOException("page")
+    /** A page of a source. Answers that ask for the remote client hub go through [Rch] and are asked again once.
+     * An HTTP error reads as an empty page, or throws [HttpError] when [strict]. */
+    suspend fun page(url: String, timeoutSec: Long = 15, strict: Boolean = false): Page {
+        val text = getHandlingRch(url, timeoutSec, strict) ?: throw IOException("page")
         val t = text.trim()
         if (t.startsWith("{")) runCatching { JSONObject(t) }.getOrNull()?.let { deny(it) }
         return Page(Html.elements(t, "videos__item").map(::item), Html.elements(t, "videos__button").map(::item))
     }
 
-    private suspend fun getHandlingRch(url: String, timeoutSec: Long = 15): String? {
+    private suspend fun getHandlingRch(url: String, timeoutSec: Long = 15, strict: Boolean = false): String? {
         val u = account(abs(url))
         // The path only: the query carries the account token.
         val path = Uri.parse(u).path
-        val text = get(u, timeoutSec) ?: return null
+        val text = get(u, timeoutSec, strict) ?: return null
         val j = text.trim().takeIf { it.startsWith("{") }?.let { runCatching { JSONObject(it) }.getOrNull() }
         if (j != null && j.optBoolean("rch")) {
             if (!Rch.ensure(j)) { android.util.Log.w("homescreen", "showy page $path: rch not ready"); return null }
-            return get(u, timeoutSec).also { android.util.Log.i("homescreen", "showy page $path via rch: ${it?.length}") }
+            return get(u, timeoutSec, strict).also { android.util.Log.i("homescreen", "showy page $path via rch: ${it?.length}") }
         }
         return text
     }
@@ -484,11 +531,14 @@ object Showy {
     /** Net's client with a longer read timeout, one per timeout: they share its pool and cache. */
     private val clients = java.util.concurrent.ConcurrentHashMap<Long, okhttp3.OkHttpClient>()
 
-    internal suspend fun get(url: String, timeoutSec: Long = 15): String? = try {
+    internal suspend fun get(url: String, timeoutSec: Long = 15, strict: Boolean = false): String? = try {
         val c = clients.getOrPut(timeoutSec) { Net.client.newBuilder().readTimeout(timeoutSec, java.util.concurrent.TimeUnit.SECONDS).build() }
         c.newCall(Request.Builder().url(url).header("User-Agent", UA).cacheControl(CacheControl.FORCE_NETWORK).build())
-            .await { r -> r.body?.string() }
+            .await { r -> if (strict && !r.isSuccessful) throw HttpError(r.code) else r.body?.string() }
     } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: HttpError) {
+        android.util.Log.w("homescreen", "showy get: HTTP ${e.code}")
         throw e
     } catch (e: Exception) {
         android.util.Log.w("homescreen", "showy get: $e")

@@ -314,6 +314,7 @@ private fun FileRow(s: WatchSession, item: Showy.Item, focused: Boolean, mark: r
             } else {
                 BasicText(item.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f), style = text(Type.BODY, 500, fg))
             }
+            if (item.unsure) BasicText("возможна другая часть", maxLines = 1, style = text(Type.CAPTION, 400, sub))
             ep?.runtime?.takeIf { it > 0 }?.let { BasicText("$it мин", style = text(Type.CAPTION, 400, sub)) }
             item.hdr?.let { BasicText(it, style = text(Type.CAPTION, 500, sub)) }
             item.sizeGb?.let { BasicText(gb(it), style = text(Type.CAPTION, 600, fg)) }

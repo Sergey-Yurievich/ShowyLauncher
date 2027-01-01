@@ -191,6 +191,22 @@ object Tmdb {
         return out
     }
 
+    /**
+     * Whether another film of the same series came out in the same [year] as film [id] (the second and third «Матрица»,
+     * 2003): a search by the series' name and year cannot tell those apart. Null when TMDB did not answer.
+     */
+    suspend fun sameYearPart(id: Int, year: String): Boolean? {
+        val film = get("movie/$id") ?: return null
+        val series = film.optJSONObject("belongs_to_collection")?.optInt("id")?.takeIf { it > 0 } ?: return false
+        return sameYearPart(get("collection/$series") ?: return null, id, year)
+    }
+
+    internal fun sameYearPart(series: JSONObject, id: Int, year: String): Boolean {
+        var found = false
+        series.optJSONArray("parts").forEachObj { p -> if (p.optInt("id") != id && p.optString("release_date").take(4) == year) found = true }
+        return found && year.isNotEmpty()
+    }
+
     suspend fun details(media: Media, id: Int): Details? {
         val tv = media == Media.TV
         val j = get(

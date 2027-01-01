@@ -71,6 +71,9 @@ class WatchSession(
     /** Why the list is empty, or what went wrong with the last OK. */
     var note by mutableStateOf("")
         private set
+    /** The list may lack some files (see [Showy.Page.incomplete]): picking the same source again asks once more. */
+    var incomplete = false
+        private set
 
     var zone by mutableStateOf(Zone.LIST)
     var chip by mutableIntStateOf(0)
@@ -276,8 +279,10 @@ class WatchSession(
         pageJob = scope.launch {
             busy = true
             note = ""
+            incomplete = false
             val answered = try {
                 var page = first()
+                val partial = page.incomplete
                 var followedVoice = false
                 for (step in 0 until 4) {
                     if (page.files.isEmpty() && page.similar.isNotEmpty()) {
@@ -314,6 +319,7 @@ class WatchSession(
                     break
                 }
                 files.firstOrNull()?.let { requestSeason(seasonOf(it)) }
+                incomplete = partial
                 true
             } catch (e: Showy.Denied) {
                 busy = false
@@ -335,7 +341,8 @@ class WatchSession(
                 val i = sources.indexOf(source)
                 sources.drop(i + 1).firstOrNull { it.show }?.let { selectSource(it, auto = true); return@launch }
             }
-            if (list.isEmpty()) note = if (answered) "Источник ничего не нашёл. Выберите другой." else "Источник не ответил. Выберите другой."
+            if (incomplete) note = "Showy ответил не полностью, откройте источник ещё раз"
+            else if (list.isEmpty()) note = if (answered) "Источник ничего не нашёл. Выберите другой." else "Источник не ответил. Выберите другой."
             idx = startIndex()
             // The focus may already be down in «В ролях» or «Похожее» (back from one of their titles): the files do not take it.
             if (zone != Zone.CAST && zone != Zone.RELATED) { if (list.isEmpty()) zone = Zone.CHIPS else if (picker == null) zone = Zone.LIST }

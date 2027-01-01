@@ -513,7 +513,7 @@ private class Actions(
                 ok -> {
                     w.picker = null
                     when (picker) {
-                        WatchSession.Chip.SOURCE -> w.sources.getOrNull(w.pickIdx)?.let { if (it != w.source) w.selectSource(it) }
+                        WatchSession.Chip.SOURCE -> w.sources.getOrNull(w.pickIdx)?.let { if (it != w.source || w.incomplete) w.selectSource(it) }
                         WatchSession.Chip.SEASON -> if (w.pickIdx != w.season) w.selectSeason(w.pickIdx)
                         WatchSession.Chip.VOICE -> if (w.pickIdx != w.voice) w.selectVoice(w.pickIdx)
                         WatchSession.Chip.TRAILER, WatchSession.Chip.BOOKMARK -> {}
